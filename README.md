@@ -1,5 +1,7 @@
 # Earshot
 
+Earshot is becoming the part of [Scribe](https://github.com/n8watkins/scribe) that goes into your calls. Until that is built, it runs as the separate app described here. See [the plan](PLAN.md).
+
 A private meeting notetaker for Google Meet and Zoom. It joins the calls on your calendar, records them, shows the transcript while people talk, and writes notes when the call ends. Transcripts and recordings are kept in the `data` folder on your computer.
 
 ## Start it
