@@ -1,23 +1,36 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import ffmpeg from 'ffmpeg-static';
 import { startMocks } from './mocks.js';
 
 const PORT = 4790 + Math.floor(Math.random() * 100);
 const URL_ = `http://127.0.0.1:${PORT}`;
 const HOUR = 3_600_000;
 const data = mkdtempSync(path.join(tmpdir(), 'earshot-'));
+const models = path.join(data, 'scribe-models');
+const heardLog = path.join(data, 'whisper.log');
+mkdirSync(models);
+for (const name of ['ggml-small.en-q5_1.bin', 'ggml-parakeet-tdt-0.6b-v3-q8_0.bin', 'ggml-medium.bin.part']) writeFileSync(path.join(models, name), '');
+const heard = () => readFileSync(heardLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+/** A real sound file with one tone per channel. */
+const sound = (format, ...tones) => {
+  const file = path.join(data, `made.${format}`);
+  execFileSync(ffmpeg, ['-v', 'error', '-y', ...tones.flatMap((hz) => ['-f', 'lavfi', '-i', hz ? `sine=${hz}:d=4` : 'anullsrc=d=4']), ...(tones.length === 2 ? ['-filter_complex', 'amerge'] : []), file]);
+  return readFileSync(file);
+};
 let mocks; let app; let log = '';
 
-async function launch() {
+async function launch(extra = {}) {
   app = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'src/server.js'], { env: {
     PATH: process.env.PATH, PORT, DATA_DIR: data, SYNC_MS: 600_000, POLL_MS: 100,
     CALENDAR_ICAL_URL: `${mocks.base}/cal.ics`, ATTENDEE_URL: mocks.base, ATTENDEE_API_KEY: 'att-key',
-    DEEPGRAM_URL: mocks.base, DEEPGRAM_API_KEY: 'dg', ANTHROPIC_BASE_URL: mocks.base, ANTHROPIC_API_KEY: 'sk-test',
+    WHISPER_CLI: path.resolve('test/fake-whisper.js'), WHISPER_MODEL_DIR: models, FAKE_WHISPER_LOG: heardLog, ...extra,
+    ANTHROPIC_BASE_URL: mocks.base, ANTHROPIC_API_KEY: 'sk-test',
   } });
   app.stdout.on('data', (d) => { log += d; }); app.stderr.on('data', (d) => { log += d; });
   await until(async () => (await fetch(`${URL_}/api/home`).catch(() => null))?.ok);
@@ -50,7 +63,8 @@ test('books notetakers from the calendar and follows changes', async () => {
   const [meet, zoom] = ['meet.google', 'zoom.us'].map((s) => state.created.find((b) => b.meeting_url.includes(s)));
   assert.equal(Date.parse(meet.join_at), start);
   assert.deepEqual(meet.transcription_settings, { meeting_closed_captions: { merge_consecutive_captions: true } });
-  assert.deepEqual(zoom.transcription_settings, { deepgram: { language: 'multi' } });
+  assert.deepEqual(zoom.transcription_settings, meet.transcription_settings);
+  assert.deepEqual([zoom.zoom_settings, meet.zoom_settings], [{ sdk: 'web' }, undefined], 'Zoom only has captions in its web client');
   assert.match(meet.bot_chat_message.message, /recording/);
   assert.equal((await home()).upcoming.find((m) => m.title === 'Their Zoom').plan.reason, 'zoom-external');
 
@@ -124,19 +138,71 @@ test('explains why Zoom kept the notetaker out', async () => {
   mocks.state.utterances = heard;
 });
 
-test('a computer recording survives a restart and is transcribed by side', async () => {
+const restart = async (extra) => { app.kill(); await new Promise((r) => app.once('exit', r)); await launch(extra); };
+const settled = (id) => until(async () => { const x = (await call('GET', `/api/meetings/${id}`)).body; return (x.status === 'failed' || (x.status === 'done' && !x.writing_notes)) && x; }, 'transcript');
+const said = (m) => m.segments.map((s) => [s.speaker, s.start_ms, s.text]);
+
+test('a computer recording survives a restart and is transcribed here, by side', async () => {
   const { body: m } = await call('POST', '/api/recordings', { title: 'Client call' });
-  await call('POST', `/api/recordings/${m.id}/piece`, Buffer.from('one'));
-  await call('POST', `/api/recordings/${m.id}/piece`, Buffer.from('two'));
-  app.kill(); await new Promise((r) => app.once('exit', r)); await launch();
-  const done = await until(async () => { const x = (await call('GET', `/api/meetings/${m.id}`)).body; return x.status === 'done' && x.notes && x; }, 'transcript');
-  assert.deepEqual(done.segments.map((s) => s.speaker), ['You', 'Speaker 1']);
-  const sent = mocks.state.deepgram.at(-1);
-  assert.equal(sent.raw.toString(), 'onetwo'); assert.equal(sent.query.multichannel, 'true');
-  const up = await call('POST', '/api/upload?name=..%2F..%2Fold%20call.mp3', Buffer.from('abc'));
+  const webm = sound('webm', 300, 880);
+  await call('POST', `/api/recordings/${m.id}/piece`, webm.subarray(0, 5000));
+  await call('POST', `/api/recordings/${m.id}/piece`, webm.subarray(5000));
+  await restart();
+  assert.deepEqual(said(await settled(m.id)), [['You', 500, 'Hello from my side.'], ['Others', 2200, 'And hello back.']]);
+  const [left, right] = heard().slice(-2);
+  assert.ok(Math.abs(left.hz - 300) < 5 && Math.abs(right.hz - 880) < 5, `each side stays separate: ${left.hz}, ${right.hz}`);
+  assert.deepEqual([left.rate, left.channels, left.language, path.basename(left.model)], [16000, 1, 'en', 'ggml-small.en-q5_1.bin']);
+  assert.deepEqual(readdirSync(path.join(data, 'work')), [], 'working copies are removed');
+});
+
+test('uploads, silence and unreadable files', async () => {
+  const up = await call('POST', '/api/upload?name=..%2F..%2Fold%20call.mp3', sound('mp3', 440));
   assert.equal(up.body.title, 'old call');
-  await until(async () => mocks.state.deepgram.at(-1).type === 'audio/mpeg', 'upload');
+  assert.deepEqual(said(await settled(up.body.id)), [['Speaker', 1000, 'Shall we start? Yes, go ahead.']]);
+  const quiet = await settled((await call('POST', '/api/upload?name=quiet.wav', sound('wav', 0))).body.id);
+  assert.match(quiet.note, /Nobody was heard/);
+  const junk = await settled((await call('POST', '/api/upload?name=junk.mp3', Buffer.from('abc'))).body.id);
+  assert.equal(junk.status, 'failed'); assert.match(junk.note, /recording is saved\. No sound could be read/);
   assert.equal((await call('POST', '/api/upload?name=x.exe', Buffer.from('abc'))).status, 400);
+});
+
+async function noCaptionCall() {
+  const { body: m } = await call('POST', '/api/meetings', { url: `https://zoom.us/j/${Math.floor(Math.random() * 1e9)}?pwd=x` });
+  Object.assign([...mocks.state.bots.values()].at(-1), { state: 'ended', transcription_state: 'complete', recording_state: 'complete' });
+  return settled(m.id);
+}
+
+test('a call without captions gets its transcript and names here', async () => {
+  const { state } = mocks;
+  const before = [state.utterances, state.media];
+  state.utterances = []; state.media = sound('mp4', 440);
+  assert.equal(await noCaptionCall().then((m) => JSON.stringify(said(m))), JSON.stringify([['Ana', 1000, 'Shall we start?'], ['Ben', 2100, 'Yes, go ahead.']]));
+
+  await restart({ FAKE_WHISPER_BROKEN: '1' });
+  const broken = await noCaptionCall();
+  assert.equal(broken.status, 'failed'); assert.equal(broken.has_recording, true); assert.match(broken.note, /pick a smaller model/);
+  [state.utterances] = before;
+  await call('PUT', '/api/settings', { callTranscript: 'whisper' });
+  const kept = await noCaptionCall();
+  assert.equal(kept.status, 'done'); assert.equal(kept.segments[0].speaker, 'Priya', 'captions are kept when Whisper fails');
+  await restart();
+  assert.equal((await noCaptionCall()).segments[0].speaker, 'Ana', 'Whisper replaces the captions when asked to');
+  await call('PUT', '/api/settings', { callTranscript: 'captions' });
+  [, state.media] = before;
+});
+
+test('finds Scribe’s models and says what is missing', async () => {
+  assert.deepEqual((await call('GET', '/api/whisper')).body, { program: true, models: [{ name: 'small.en-q5_1', englishOnly: true }] });
+  assert.match((await call('POST', '/api/settings/check/whisper')).body.message, /small\.en-q5_1/);
+  await call('PUT', '/api/settings', { language: 'es' });
+  assert.match((await call('POST', '/api/settings/check/whisper')).body.error, /only knows English/);
+  writeFileSync(path.join(models, 'ggml-tiny.bin'), '');
+  await call('POST', '/api/settings/check/whisper');
+  assert.deepEqual([heard().at(-1).language, path.basename(heard().at(-1).model)], ['es', 'ggml-tiny.bin']);
+  await call('PUT', '/api/settings', { language: 'multi' });
+  await restart({ WHISPER_CLI: '/nowhere/whisper-cli' });
+  assert.match((await call('POST', '/api/settings/check/whisper')).body.error, /install Scribe/);
+  assert.ok(existsSync('models/silero-vad.bin'));
 });
 
 test('keeps other sites out and keys hidden', async () => {

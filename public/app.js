@@ -304,7 +304,7 @@ function notesPanel(m, go, live) {
 // ---- settings ----
 
 async function settingsPage() {
-  const s = await api('GET', '/api/settings');
+  const [s, whisper] = await Promise.all([api('GET', '/api/settings'), api('GET', '/api/whisper')]);
   const secret = (key, label, placeholder) => h('label', { className: 'field' }, h('span', {}, label),
     h('input', { type: 'password', name: key, autocomplete: 'off', placeholder: s[key].set ? 'Saved. Paste a new one to replace it.' : placeholder, disabled: s[key].fromEnv }));
   const plain = (key, label, hint) => h('label', { className: 'field' }, h('span', {}, label), h('input', { type: 'text', name: key, value: s[key].value, disabled: s[key].fromEnv }), hint && h('small', { className: 'soft' }, hint));
@@ -345,14 +345,16 @@ async function settingsPage() {
       toggle('autoJoin', 'Join calls on my calendar by itself'),
       toggle('announce', 'Post a message in the call chat saying it is being recorded'),
       plain('botName', 'Name people see in the call'),
-      choice('meetTranscription', 'Google Meet transcript', { captions: 'Google’s own captions, no extra account', deepgram: 'Deepgram, more accurate (add its key inside Attendee too)' }),
+      choice('callTranscript', 'Final transcript', { captions: 'Keep the captions from Google Meet or Zoom', whisper: 'Redo it with Whisper on this computer after the call' }),
       choice('recordingFormat', 'Save', { mp4: 'Video and sound', mp3: 'Sound only' }),
       toggle('zoomExternal', 'My Zoom app is approved by Zoom, so also join Zoom calls other people host'),
-      h('p', { className: 'small soft' }, 'For Zoom, add your Zoom app’s client ID and secret and a Deepgram key inside Attendee, under Settings then Credentials.'),
+      h('p', { className: 'small soft' }, 'For Zoom, add your Zoom app’s client ID and secret inside Attendee, under Settings then Credentials.'),
       plain('attendeeUrl', 'Attendee address', 'Change this only if you run your own copy of Attendee.')),
-    card('deepgram', 'Transcripts of recordings from this computer',
-      h('p', {}, 'Deepgram turns recordings made with “Record this computer” and uploads into text. Get a key at ', out('https://console.deepgram.com/signup', 'console.deepgram.com'), '.'),
-      secret('deepgramKey', 'Deepgram API key', 'Paste the key'),
+    card('whisper', 'Speech to text on this computer',
+      h('p', {}, 'Earshot uses the Whisper models you already have in Scribe. It’s free, and the sound never leaves this computer.'),
+      !whisper.program ? h('p', { className: 'bad' }, 'Scribe was not found on this computer.')
+        : !whisper.models.length && h('p', { className: 'bad' }, 'Scribe is here, but it has no Whisper model yet. Download one on its Models page.'),
+      choice('whisperModel', 'Model', { '': 'The most accurate one', ...Object.fromEntries(whisper.models.map((m) => [m.name, m.englishOnly ? `${m.name} (English only)` : m.name])) }),
       choice('language', 'Spoken language', { multi: 'Detect it', en: 'English', es: 'Spanish', fr: 'French', de: 'German', pt: 'Portuguese', it: 'Italian', nl: 'Dutch', hi: 'Hindi', ja: 'Japanese' })),
     card('claude', 'Written notes',
       h('p', {}, 'Claude writes the summary, decisions and action items, and answers questions about a call. Get a key at ', out('https://platform.claude.com/settings/keys', 'platform.claude.com'), '. Without one you still get full transcripts.'),

@@ -1,4 +1,5 @@
 import { get } from './settings.js';
+import { joinTurns } from './turns.js';
 
 /** Client for Attendee, the service that puts a notetaker into Meet and Zoom calls. */
 async function call(method, path, body) {
@@ -46,15 +47,16 @@ export const deleteData = (id) => call('POST', `/bots/${encodeURIComponent(id)}/
 /** joinAt null means join now. */
 export async function createBot(meeting, joinAt) {
   const key = `earshot-${meeting.id}`;
-  const useDeepgram = meeting.platform === 'zoom' || get('meetTranscription') === 'deepgram';
   const body = {
     meeting_url: meeting.url,
     bot_name: get('botName'),
     deduplication_key: key,
-    transcription_settings: useDeepgram
-      ? { deepgram: { language: get('language') } }
-      : { meeting_closed_captions: { merge_consecutive_captions: true } },
-    recording_settings: get('recordingFormat') === 'mp3' ? { format: 'mp3' } : { format: 'mp4', resolution: '720p' },
+    transcription_settings: { meeting_closed_captions: { merge_consecutive_captions: true } },
+    recording_settings: {
+      ...(get('recordingFormat') === 'mp3' ? { format: 'mp3' } : { format: 'mp4', resolution: '720p' }),
+      record_participant_speech_start_stop_events: true, // who spoke when, for transcripts made on this computer
+    },
+    ...(meeting.platform === 'zoom' && { zoom_settings: { sdk: 'web' } }), // the only Zoom client with captions
   };
   if (joinAt) body.join_at = new Date(joinAt).toISOString();
   if (get('announce') === 'on') {
@@ -86,19 +88,33 @@ export function toSegments(utterances, recordingStartMs) {
     .sort((a, b) => a.at - b.at);
   if (!spoken.length) return [];
   const zero = recordingStartMs || spoken[0].at;
-  const turns = [];
-  for (const u of spoken) {
+  return joinTurns(spoken.map((u) => {
     const start_ms = Math.max(0, u.at - zero);
-    const end_ms = start_ms + Math.max(0, u.length || 0);
-    const last = turns.at(-1);
-    if (last && last.speaker === u.speaker && start_ms - last.end_ms < 1500 && last.text.length < 400) {
-      last.text += ` ${u.text}`;
-      last.end_ms = Math.max(last.end_ms, end_ms);
-    } else {
-      turns.push({ speaker: u.speaker, start_ms, end_ms, text: u.text });
+    return { speaker: u.speaker, start_ms, end_ms: start_ms + Math.max(0, u.length || 0), text: u.text };
+  }));
+}
+
+/** Who spoke when, with times counted from the start of the recording. */
+export async function getSpoken(id, recordingStartMs) {
+  const events = [];
+  let query = '';
+  do {
+    const page = await call('GET', `/bots/${encodeURIComponent(id)}/participant_events${query}`);
+    events.push(...page.results);
+    query = page.next ? new URL(page.next).search : '';
+  } while (query);
+  const spoken = []; const open = new Map();
+  for (const e of events.sort((a, b) => a.timestamp_ms - b.timestamp_ms)) {
+    const at = e.timestamp_ms - recordingStartMs;
+    if (e.event_type === 'speech_start' && !open.has(e.participant_uuid)) {
+      const span = { speaker: e.participant_name || 'Unknown speaker', start_ms: at, end_ms: Infinity };
+      open.set(e.participant_uuid, span); spoken.push(span);
+    } else if (['speech_stop', 'leave'].includes(e.event_type) && open.has(e.participant_uuid)) {
+      open.get(e.participant_uuid).end_ms = at;
+      open.delete(e.participant_uuid);
     }
   }
-  return turns;
+  return spoken;
 }
 
 const REASONS = [

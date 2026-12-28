@@ -1,8 +1,8 @@
-// Stand-ins for Google Calendar, Attendee, Deepgram and Claude, shaped after their published API references.
+// Stand-ins for Google Calendar, Attendee and Claude, shaped after their published API references.
 import http from 'node:http';
 
 export async function startMocks() {
-  const state = { events: [], bots: new Map(), created: [], cancelled: [], deleted: [], deepgram: [], claude: [], calendarDown: false, dropNextCreate: false };
+  const state = { events: [], bots: new Map(), created: [], cancelled: [], deleted: [], claude: [], calendarDown: false, dropNextCreate: false };
   const T0 = 1_760_000_000_000;
   state.utterances = [
     { speaker_name: 'Priya', timestamp_ms: T0 + 2000, duration_ms: 3000, transcription: { transcript: 'Shall we ship the pricing page on Thursday?' } },
@@ -10,6 +10,11 @@ export async function startMocks() {
     { speaker_name: 'Sam', timestamp_ms: T0 + 8500, duration_ms: 1000, transcription: { transcript: 'Before lunch.' } },
     { speaker_name: 'Priya', timestamp_ms: T0 + 11000, duration_ms: 1000, transcription: { transcript: '' } },
   ].map((u) => ({ speaker_uuid: u.speaker_name, speaker_user_uuid: null, speaker_is_host: false, ...u }));
+  // Two pages of who spoke when: Ana for the first two seconds, then Ben.
+  state.events_pages = [
+    [['Ana', 'join', 0], ['Ana', 'speech_start', 900], ['Ana', 'speech_stop', 2000]],
+    [['Ben', 'speech_start', 2050]],
+  ].map((page) => page.map(([name, event_type, at]) => ({ participant_uuid: name, participant_name: name, event_type, event_data: {}, timestamp_ms: T0 + at })));
   state.media = Buffer.from('fake-video-bytes');
 
   const stamp = (ms) => new Date(ms).toISOString().replace(/[-:]|\.\d+/g, '');
@@ -39,19 +44,15 @@ export async function startMocks() {
       if (!bot) return send(404, { error: 'Bot not found' });
       if (req.method === 'DELETE') { state.bots.delete(id); state.cancelled.push(id); return send(200, {}); }
       if (sub === 'transcript') return send(200, state.utterances);
+      if (sub === 'participant_events') {
+        const n = Number(url.searchParams.get('cursor') || 0);
+        return send(200, { next: state.events_pages[n + 1] ? `http://attendee.example${url.pathname}?cursor=${n + 1}` : null, previous: null, results: state.events_pages[n] });
+      }
       if (sub === 'recording') return send(200, { url: `http://127.0.0.1:${server.address().port}/media.mp4?sig=1`, start_timestamp_ms: T0 });
       if (sub === 'delete_data') { state.deleted.push(id); return send(200, bot); }
       if (sub === 'leave') { bot.state = 'leaving'; return send(200, bot); }
       return send(200, bot);
     }
-    if (url.pathname === '/v1/listen') {
-      state.deepgram.push({ query: Object.fromEntries(url.searchParams), size: raw.length, raw, type: req.headers['content-type'] });
-      return send(200, { results: { utterances: [
-        { start: 0.5, end: 2, channel: 0, speaker: 0, transcript: 'Hello from my side.' },
-        { start: 2.2, end: 4, channel: 1, speaker: 0, transcript: 'And hello from the other side.' },
-      ] } });
-    }
-    if (url.pathname === '/v1/projects') return send(200, { projects: [] });
     if (url.pathname.startsWith('/v1/models/')) return send(200, { id: url.pathname.split('/')[3], type: 'model' });
     if (url.pathname === '/v1/messages') {
       const body = JSON.parse(raw); state.claude.push(body);

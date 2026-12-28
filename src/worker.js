@@ -7,7 +7,7 @@ import { db, REC_DIR, createMeeting, updateMeeting, getMeeting, getSegments, rep
 import { get } from './settings.js';
 import { fetchCalendar, parseCalendar } from './calendar.js';
 import * as attendee from './attendee.js';
-import { transcribeFile } from './transcribe.js';
+import { transcribe } from './whisper.js';
 import { writeNotes } from './notes.js';
 
 const MINUTE = 60_000;
@@ -150,6 +150,7 @@ export async function pollBots() {
     const rows = db.prepare(`SELECT * FROM meetings WHERE bot_id IS NOT NULL AND status NOT IN ('done', 'failed')
       AND (status != 'upcoming' OR start_ms < ?)`).all(Date.now() + 3 * MINUTE);
     for (const row of rows) {
+      if (transcribing.has(row.id)) continue;
       try { await follow(row); } catch (error) {
         if (error.status === 404) updateMeeting(row.id, { status: 'failed', note: 'Attendee no longer has this notetaker.' });
         else console.error(`Could not check on a notetaker: ${error.message}`);
@@ -212,9 +213,35 @@ async function collect(row, bot) {
     updateMeeting(row.id, { status: 'failed', note: attendee.failureReason(bot) });
     return;
   }
-  updateMeeting(row.id, { end_ms: Math.max(row.start_ms, row.ended_seen_ms) });
-  await finish(row.id, recordingMissing ? 'The transcript is here, but the recording could not be downloaded from Attendee.'
-    : failed ? `The notetaker dropped out early. ${attendee.failureReason(bot)}` : null);
+  row = updateMeeting(row.id, { end_ms: Math.max(row.start_ms, row.ended_seen_ms) });
+  const note = recordingMissing ? 'The transcript is here, but the recording could not be downloaded from Attendee.'
+    : failed ? `The notetaker dropped out early. ${attendee.failureReason(bot)}` : null;
+  if (row.recording && (!segments.length || get('callTranscript') === 'whisper')) transcribeCall(row, recordingStart, note);
+  else await finish(row.id, note);
+}
+
+const showProgress = (id) => (n) => updateMeeting(id, { note: `Turning speech into text on this computer, ${n}% done.` });
+
+/** Runs Whisper on a call the notetaker recorded, while other calls are still being followed. */
+const transcribing = new Set();
+async function transcribeCall(row, recordingStart, note) {
+  transcribing.add(row.id);
+  const file = path.join(REC_DIR, row.recording);
+  try {
+    const spoken = recordingStart ? await attendee.getSpoken(row.bot_id, recordingStart).catch((error) => {
+      console.error(`Could not get the speakers' names: ${error.message}`);
+      return null;
+    }) : null;
+    const turns = await transcribe(file, { spoken, onProgress: showProgress(row.id) });
+    if (turns.length) replaceSegments(row.id, turns);
+    await finish(row.id, note);
+  } catch (error) {
+    if (getSegments(row.id).length) {
+      await finish(row.id, `This is the call's own captions, because Whisper could not run. ${error.message}`);
+    } else updateMeeting(row.id, { status: 'failed', note: `The recording is saved, but the call had no captions. ${error.message}` });
+  } finally {
+    transcribing.delete(row.id);
+  }
 }
 
 async function download(row, url) {
@@ -261,12 +288,12 @@ export async function makeNotes(id) {
 export async function processLocal(id) {
   const row = updateMeeting(id, { status: 'processing', note: null });
   try {
-    const segments = await transcribeFile(path.join(REC_DIR, row.recording), row.recording_type, { twoSided: row.source !== 'upload' });
+    const segments = await transcribe(path.join(REC_DIR, row.recording), { twoSided: row.source !== 'upload', onProgress: showProgress(id) });
     if (!getMeeting(id)) return;
     replaceSegments(id, segments);
     await finish(id);
   } catch (error) {
-    if (getMeeting(id)) updateMeeting(id, { status: 'failed', note: error.message });
+    updateMeeting(id, { status: 'failed', note: `The recording is saved. ${error.message}` });
   }
 }
 

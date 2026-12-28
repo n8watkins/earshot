@@ -9,10 +9,10 @@ const FIELDS = {
   announce: { env: 'ANNOUNCE', default: 'on' },
   attendeeKey: { env: 'ATTENDEE_API_KEY', secret: true },
   attendeeUrl: { env: 'ATTENDEE_URL', default: 'https://app.attendee.dev' },
-  meetTranscription: { env: 'MEET_TRANSCRIPTION', default: 'captions' }, // captions | deepgram
+  callTranscript: { env: 'CALL_TRANSCRIPT', default: 'captions' },       // captions | whisper
   recordingFormat: { env: 'RECORDING_FORMAT', default: 'mp4' },          // mp4 | mp3
   zoomExternal: { env: 'ZOOM_EXTERNAL', default: 'off' },
-  deepgramKey: { env: 'DEEPGRAM_API_KEY', secret: true },
+  whisperModel: { env: 'WHISPER_MODEL' },                                // empty = the most accurate one
   language: { env: 'TRANSCRIPT_LANGUAGE', default: 'multi' },
   anthropicKey: { env: 'ANTHROPIC_API_KEY', secret: true },
   anthropicModel: { env: 'ANTHROPIC_MODEL', default: 'claude-opus-5-6' },

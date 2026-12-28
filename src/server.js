@@ -10,7 +10,7 @@ import * as settings from './settings.js';
 import * as worker from './worker.js';
 import * as attendee from './attendee.js';
 import { findMeetingLink } from './calendar.js';
-import { checkDeepgram } from './transcribe.js';
+import * as whisper from './whisper.js';
 import { answerQuestion, checkClaude, clock } from './notes.js';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -113,7 +113,7 @@ const routes = {
   'GET /api/home': () => {
     const now = Date.now();
     return {
-      setup: { calendar: Boolean(settings.get('calendarUrl')), attendee: Boolean(settings.get('attendeeKey')), deepgram: Boolean(settings.get('deepgramKey')), claude: Boolean(settings.get('anthropicKey')) },
+      setup: { calendar: Boolean(settings.get('calendarUrl')), attendee: Boolean(settings.get('attendeeKey')), claude: Boolean(settings.get('anthropicKey')) },
       calendar: worker.calendarState,
       upcoming: db.prepare(`SELECT * FROM meetings WHERE status = 'upcoming' AND (end_ms IS NULL OR end_ms > ?) ORDER BY start_ms LIMIT 60`).all(now).map(present),
       live: db.prepare(`SELECT * FROM meetings WHERE status IN ('joining','waiting','recording','processing') ORDER BY start_ms DESC`).all().map(present),
@@ -125,6 +125,7 @@ const routes = {
   'POST /api/sync': async () => { await worker.syncCalendar(); return worker.calendarState; },
 
   'GET /api/settings': () => settings.publicView(),
+  'GET /api/whisper': () => whisper.describe(),
   'PUT /api/settings': async (req) => {
     const changes = await readJson(req);
     try { settings.save(changes); } catch (error) { throw new Problem(400, error.message); }
@@ -140,12 +141,12 @@ const routes = {
         return n ? `Connected. ${n} Meet or Zoom ${n === 1 ? 'call' : 'calls'} in the next 7 days.` : 'Connected. No Meet or Zoom calls in the next 7 days.';
       },
       attendee: async () => { await attendee.check(); return 'Connected.'; },
-      deepgram: async () => { await checkDeepgram(); return 'Connected.'; },
+      whisper: async () => `Ready. Recordings will use the ${await whisper.check()} model.`,
       claude: async () => { await checkClaude(); return 'Connected.'; },
     };
     if (!Object.hasOwn(checks, name)) throw new Problem(404, 'Unknown check');
     try { return { message: await checks[name]() }; } catch (error) {
-      throw new Problem(400, name === 'claude' ? 'Claude did not accept that key or model name' : error.message);
+      throw new Problem(400, name === 'claude' ? 'Claude did not accept that key or model name' : error.message.replace(', then choose Try again', ''));
     }
   },
 
@@ -340,3 +341,4 @@ server.listen(PORT, HOST, () => {
   console.log(`Earshot is running. Open http://${LOOPBACK ? 'localhost' : HOST}:${PORT}`);
   worker.start();
 });
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => process.exit());
