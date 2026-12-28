@@ -58,3 +58,7 @@ Earshot only answers on this computer. To run it on a server, set `HOST=0.0.0.0`
 ```bash
 npm test
 ```
+
+## License
+
+[MIT](LICENSE)
